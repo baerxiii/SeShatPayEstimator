@@ -556,6 +556,7 @@
         const STORAGE_KEYS = {
             localOnly: 'se_shat_local_only',
             payHistory: 'payHistory',
+            pendingPayHistory: 'se_shat_pending_pay_history_v1',
             paystubs: 'paystubs',
             lastHours: 'se_shat_last_hours'
         };
@@ -573,6 +574,8 @@
         let supabaseClient = null;
         let currentUser = null;
         let activeEffectiveTaxRate = 24;
+        let historyRevision = 0;
+        const uploadingEstimates = new Set();
 
         let settings = {
             regularRate: 27.81,
@@ -592,6 +595,57 @@
 
         let payHistory = JSON.parse(localStorage.getItem(STORAGE_KEYS.payHistory)) || [];
         let paystubs = JSON.parse(localStorage.getItem(STORAGE_KEYS.paystubs)) || [];
+
+        function readPendingEstimates() {
+            return JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingPayHistory) || '[]');
+        }
+
+        function writePendingEstimates(records) {
+            localStorage.setItem(STORAGE_KEYS.pendingPayHistory, JSON.stringify(records));
+            historyRevision++;
+        }
+
+        function preserveLegacyEstimates() {
+            const legacy = JSON.parse(localStorage.getItem(STORAGE_KEYS.payHistory) || '[]');
+            const pending = readPendingEstimates();
+            const untracked = legacy.filter(record => !record.id && !record._pendingId);
+            if (!untracked.length) return;
+            untracked.forEach(record => pending.push({
+                ...record, _pendingId: crypto.randomUUID(), _syncUserId: null
+            }));
+            writePendingEstimates(pending);
+            localStorage.setItem(STORAGE_KEYS.payHistory, JSON.stringify(legacy.filter(record => record.id || record._pendingId)));
+        }
+
+        function estimateForCloud(record, userId) {
+            const mileage = Number(record.mileage || 0);
+            const net = record.netTotal != null ? Number(record.netTotal) :
+                record.netFromHours != null ? Number(record.netFromHours) + mileage : Number(record.net || 0);
+            return { pay_date: record.date, gross_pay: record.gross, net_pay: net, mileage, user_id: userId, client_id: record._pendingId };
+        }
+
+        function estimateFromCloud(record) {
+            return { ...record, date: record.pay_date, gross: record.gross_pay, net: record.net_pay };
+        }
+
+        async function uploadEstimate(record, userId) {
+            if (uploadingEstimates.has(record._pendingId)) throw new Error('An estimate upload is already in progress. Try again shortly.');
+            uploadingEstimates.add(record._pendingId);
+            try {
+                const { data, error } = await supabaseClient.from('pay_history')
+                    .upsert([estimateForCloud(record, userId)], { onConflict: 'user_id,client_id' }).select().single();
+                if (error) throw error;
+                if (!data) throw new Error('No saved estimate returned from the server.');
+                writePendingEstimates(readPendingEstimates().filter(item => item._pendingId !== record._pendingId));
+                return estimateFromCloud(data);
+            } finally {
+                uploadingEstimates.delete(record._pendingId);
+            }
+        }
+
+        function visiblePendingEstimates(userId) {
+            return readPendingEstimates().filter(record => !record._syncUserId || record._syncUserId === userId);
+        }
 
         function switchTab(tabId) {
             document.querySelectorAll('.tab-panel').forEach(panel => {
@@ -713,7 +767,8 @@
             }
             setAppVisible(false);
             updateAccountStatus('Local-only mode (stored in this browser only)');
-            payHistory = JSON.parse(localStorage.getItem(STORAGE_KEYS.payHistory)) || [];
+            preserveLegacyEstimates();
+            payHistory = visiblePendingEstimates(null);
             paystubs = JSON.parse(localStorage.getItem(STORAGE_KEYS.paystubs)) || [];
             renderHistory();
             updateTaxLearning();
@@ -1146,7 +1201,7 @@
 
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td>${row.date}</td>
+                    <td>${row.date}${row._pendingId ? ' (device only)' : ''}</td>
                     <td>${formatCurrency(gross)}</td>
                     <td>${formatCurrency(netFromHours)}</td>
                     <td>${formatCurrency(mileage)}</td>
@@ -1174,37 +1229,68 @@
                 netTotal: pay.netTotal
             };
 
-            if (supabaseClient && !isLocalOnlyRequested()) {
-                const { data: { user } } = await supabaseClient.auth.getUser();
-                if (user) {
-                    const { data, error } = await supabaseClient
-                        .from('pay_history')
-                        .insert([{ ...newRecord, user_id: user.id }])
-                        .select()
-                        .single();
-                    if (error) {
-                        console.error('Supabase pay_history error:', error);
-                    } else if (data) {
-                        newRecord.id = data.id;
-                    }
-                }
+            preserveLegacyEstimates();
+            payHistory = payHistory.filter(record => record.id || record._pendingId);
+            for (const record of visiblePendingEstimates(currentUser?.id)) {
+                if (!payHistory.some(item => item._pendingId === record._pendingId)) payHistory.push(record);
             }
-
+            newRecord._pendingId = crypto.randomUUID();
+            newRecord._syncUserId = currentUser?.id || null;
+            const pending = readPendingEstimates();
+            pending.unshift(newRecord);
+            writePendingEstimates(pending);
             payHistory.unshift(newRecord);
             localStorage.setItem(STORAGE_KEYS.payHistory, JSON.stringify(payHistory));
             renderHistory();
+            if (isLocalOnlyRequested()) {
+                updateAccountStatus('Estimate saved on this device only. Sign in and use Sync Now to upload it.');
+                return;
+            }
+            try {
+                if (!supabaseClient || !currentUser) throw new Error('Not signed in.');
+                const user = currentUser;
+                const data = await uploadEstimate(newRecord, user.id);
+                if (currentUser?.id !== user.id || isLocalOnlyRequested()) return;
+                const index = payHistory.findIndex(record => record._pendingId === newRecord._pendingId);
+                if (index !== -1) payHistory[index] = data;
+                localStorage.setItem(STORAGE_KEYS.payHistory, JSON.stringify(payHistory));
+                renderHistory();
+                updateAccountStatus(`Cloud Sync Active: ${user.email} • estimate saved`);
+            } catch (error) {
+                console.error('Estimate save failed:', error);
+                if (newRecord._syncUserId && currentUser?.id !== newRecord._syncUserId) return;
+                updateAccountStatus('Estimate saved on this device only: ' + error.message);
+                alert('Estimate saved on this device only. Cloud save failed: ' + error.message + '. Use Sync Now to retry.');
+            }
         }
 
         async function deleteRecord(index) {
             if (!confirm('Delete this record?')) return;
             const record = payHistory[index];
 
+            if (record?._pendingId && uploadingEstimates.has(record._pendingId)) {
+                alert('This estimate is uploading. Try deleting it again when the upload finishes.');
+                return;
+            }
             if (supabaseClient && record?.id && !isLocalOnlyRequested()) {
-                const { error } = await supabaseClient.from('pay_history').delete().eq('id', record.id);
-                if (error) console.error('Supabase error:', error);
+                const userId = currentUser?.id;
+                if (!userId) {
+                    alert('Sign in before deleting a cloud estimate.');
+                    return;
+                }
+                const { data, error } = await supabaseClient.from('pay_history').delete()
+                    .eq('id', record.id).eq('user_id', userId).select().single();
+                if (error || !data) {
+                    console.error('Supabase error:', error);
+                    alert('Could not delete the cloud estimate: ' + (error?.message || 'No record was deleted.'));
+                    return;
+                }
+                historyRevision++;
+                if (currentUser?.id !== userId || isLocalOnlyRequested()) return;
             }
 
-            payHistory.splice(index, 1);
+            if (record?._pendingId) writePendingEstimates(readPendingEstimates().filter(item => item._pendingId !== record._pendingId));
+            payHistory = payHistory.filter(item => item !== record);
             localStorage.setItem(STORAGE_KEYS.payHistory, JSON.stringify(payHistory));
             renderHistory();
         }
@@ -1627,11 +1713,11 @@
                 return;
             }
 
-            supabaseClient.auth.onAuthStateChange(async (_event, session) => {
+            supabaseClient.auth.onAuthStateChange((_event, session) => {
                 if (session?.user) {
                     currentUser = session.user;
                     setAppVisible(false);
-                    await loadUserData(false);
+                    setTimeout(() => loadUserData(false), 0);
                 } else if (!isLocalOnlyRequested()) {
                     currentUser = null;
                     setAppVisible(true);
@@ -1674,14 +1760,34 @@
                     setAppVisible(true);
                     return;
                 }
+                if (currentUser?.id !== user.id || isLocalOnlyRequested()) {
+                    throw new Error('The active account changed. Please retry sync.');
+                }
+
+                preserveLegacyEstimates();
+                const pending = visiblePendingEstimates(user.id);
+                const unassigned = pending.filter(record => !record._syncUserId);
+                const includeUnassigned = unassigned.length && confirm(`Upload ${unassigned.length} unassigned estimate(s) saved on this device to ${user.email}? Only continue if they belong to this account. Check the cloud history first: older attempts may already have saved them.`);
+                for (const record of pending) {
+                    if (!record._syncUserId && !includeUnassigned) continue;
+                    if (!record._syncUserId) {
+                        record._syncUserId = user.id;
+                        writePendingEstimates(readPendingEstimates().map(item => item._pendingId === record._pendingId ? record : item));
+                    }
+                    if (currentUser?.id !== user.id || isLocalOnlyRequested()) throw new Error('The active account changed. Please retry sync.');
+                    const saved = await uploadEstimate(record, user.id);
+                    if (currentUser?.id !== user.id || isLocalOnlyRequested()) return;
+                    const index = payHistory.findIndex(item => item._pendingId === record._pendingId);
+                    if (index !== -1) payHistory[index] = saved;
+                    localStorage.setItem(STORAGE_KEYS.payHistory, JSON.stringify(payHistory));
+                    renderHistory();
+                }
 
                 if (paystubs.length > 0) {
                     await upsertPayslipsToSupabase(paystubs);
                 }
 
                 await loadUserData(false);
-                const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-                updateAccountStatus(`Cloud Sync Active: ${user.email} • ${paystubs.length} stub(s) synced at ${nowStr}`);
             } catch (err) {
                 console.error('Sync Now failed:', err);
                 updateAccountStatus('Sync error: ' + (err.message || 'Unknown error'));
@@ -1695,13 +1801,20 @@
 
         async function loadUserData(showAlert) {
             if (supabaseClient && !isLocalOnlyRequested()) {
+                const requestedUserId = currentUser?.id;
                 const { data: { user }, error: authErr } = await supabaseClient.auth.getUser();
                 if (authErr || !user) {
+                    updateAccountStatus('Not signed in — please sign in again to sync');
                     setAppVisible(true);
                     return;
                 }
+                if (!requestedUserId || user.id !== requestedUserId || currentUser?.id !== requestedUserId || isLocalOnlyRequested()) return;
 
                 currentUser = user;
+                preserveLegacyEstimates();
+                payHistory = visiblePendingEstimates(user.id);
+                renderHistory();
+                const revision = historyRevision;
 
                 const { data: history, error: historyErr } = await supabaseClient
                     .from('pay_history')
@@ -1709,8 +1822,18 @@
                     .eq('user_id', user.id)
                     .order('created_at', { ascending: false });
 
-                if (!historyErr && history) {
-                    payHistory = history;
+                if (currentUser?.id !== user.id || isLocalOnlyRequested()) return;
+                if (historyRevision !== revision) return loadUserData(showAlert);
+                if (historyErr) {
+                    console.error('Error loading estimates:', historyErr);
+                    updateAccountStatus(`Estimate sync error (${user.email}): ${historyErr.message}`);
+                    if (showAlert) alert('Could not load estimates: ' + historyErr.message);
+                    return;
+                }
+                if (history) {
+                    const pending = visiblePendingEstimates(user.id);
+                    const pendingIds = new Set(pending.map(record => record._pendingId));
+                    payHistory = pending.concat(history.filter(record => !pendingIds.has(record.client_id)).map(estimateFromCloud));
                     localStorage.setItem(STORAGE_KEYS.payHistory, JSON.stringify(payHistory));
                     renderHistory();
                 }
@@ -1721,6 +1844,7 @@
                     .eq('user_id', user.id)
                     .order('check_date', { ascending: false });
 
+                if (currentUser?.id !== user.id || isLocalOnlyRequested()) return;
                 if (stubsErr) {
                     console.error('Error loading payslips:', stubsErr);
                     updateAccountStatus(`Sync error (${user.email}): ${stubsErr.message}`);
@@ -1728,7 +1852,9 @@
                     paystubs = stubs.map(mapSupabaseRowToLocalStub);
                     localStorage.setItem(STORAGE_KEYS.paystubs, JSON.stringify(paystubs));
                     updateTaxLearning();
-                    updateAccountStatus(`Cloud Sync Active: ${user.email} (${paystubs.length} paystub(s))`);
+                    const pendingCount = visiblePendingEstimates(user.id).length;
+                    updateAccountStatus(`Cloud Sync Active: ${user.email} • ${history.length} estimate(s), ${paystubs.length} paystub(s)` +
+                        (pendingCount ? ` • ${pendingCount} estimate(s) on this device only — use Sync Now` : ''));
                 }
 
                 if (showAlert) {
@@ -1737,7 +1863,8 @@
                 return;
             }
 
-            payHistory = JSON.parse(localStorage.getItem(STORAGE_KEYS.payHistory)) || [];
+            preserveLegacyEstimates();
+            payHistory = visiblePendingEstimates(null);
             paystubs = JSON.parse(localStorage.getItem(STORAGE_KEYS.paystubs)) || [];
             renderHistory();
             updateTaxLearning();
